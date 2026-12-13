@@ -1,0 +1,88 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+
+    // Personal expenses: private to the signed-in owner.
+    match /users/{uid}/personal/{eid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.paise is int
+        && request.resource.data.paise > 0;
+    }
+
+    match /groups/{gid} {
+
+      // Only members of a group can read it.
+      allow read: if signedIn() && request.auth.uid in resource.data.members;
+
+      // The creator starts the group as its only member.
+      allow create: if signedIn()
+        && request.resource.data.members == [request.auth.uid]
+        && request.resource.data.createdBy == request.auth.uid;
+
+      // Joining: whoever knows the group code (the group's ID) can add ONLY themselves.
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'memberNames'])
+        && request.resource.data.members.hasAll(resource.data.members)
+        && request.resource.data.members.size() == resource.data.members.size() + 1
+        && !(request.auth.uid in resource.data.members)
+        && request.auth.uid in request.resource.data.members;
+
+      match /expenses/{eid} {
+        allow read: if signedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/groups/$(gid)).data.members;
+
+        allow create: if signedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/groups/$(gid)).data.members
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.paise is int
+          && request.resource.data.paise > 0
+          && request.resource.data.participants.size() > 0
+          && request.resource.data.payer in get(/databases/$(database)/documents/groups/$(gid)).data.members
+          && get(/databases/$(database)/documents/groups/$(gid)).data.members.hasAll(request.resource.data.participants);
+
+        // Only the creator, while still a group member, can delete an expense.
+        allow delete: if signedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/groups/$(gid)).data.members
+          && resource.data.createdBy == request.auth.uid;
+      }
+
+      // Group chat: all members can read and send messages as themselves.
+      match /messages/{mid} {
+        function groupMember() {
+          return signedIn() && request.auth.uid in get(/databases/$(database)/documents/groups/$(gid)).data.members;
+        }
+        allow read: if groupMember();
+        allow create: if groupMember()
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 1000;
+      }
+    }
+
+    // One-to-one chats are readable/writable only by their two participants.
+    match /chats/{chatId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.participants;
+      allow create: if signedIn()
+        && request.auth.uid in request.resource.data.participants
+        && request.resource.data.participants.size() == 2;
+      allow update: if signedIn()
+        && request.auth.uid in resource.data.participants
+        && request.resource.data.participants == resource.data.participants;
+      match /messages/{mid} {
+        function chatParticipant() {
+          return signedIn() && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        }
+        allow read: if chatParticipant();
+        allow create: if chatParticipant()
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 1000;
+      }
+    }
+  }
+}
